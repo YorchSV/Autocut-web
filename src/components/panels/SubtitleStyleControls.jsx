@@ -8,6 +8,21 @@ const COLOR_PRESETS = [
 
 export function SubtitleStyleControls({ style, onChange, compact = false }) {
   const update = (patch) => onChange({ ...style, ...patch })
+  const fontSize = Number.isFinite(Number(style?.fontSize))
+    ? Math.max(0, Math.min(200, Math.round(Number(style.fontSize))))
+    : 36
+  const wordByWord = style?.wordByWord !== false
+
+  const handleSizeInput = (rawVal) => {
+    if (rawVal === '') {
+      update({ fontSize: 0 })
+      return
+    }
+    const parsed = Number(rawVal)
+    if (Number.isFinite(parsed)) {
+      update({ fontSize: Math.max(0, Math.min(200, Math.round(parsed))) })
+    }
+  }
 
   return (
     <div className="space-y-3 rounded-xl border border-white/[0.08] bg-[#0D1015] p-3.5">
@@ -20,37 +35,65 @@ export function SubtitleStyleControls({ style, onChange, compact = false }) {
 
       {/* Live mini caption preview */}
       {!compact && (
-        <div className="flex h-16 items-center justify-center rounded-lg border border-white/[0.07] bg-gradient-to-b from-[#161B24] to-[#0B0E13] px-3 text-center">
-          <span
-            className="font-subtitle-preview leading-tight"
-            style={{
-              fontSize: `${Math.max(14, Math.min(28, Math.round(style.fontSize * 0.6)))}px`,
-              color: style.color,
-              WebkitTextStroke: `${Math.max(0.5, style.borderWidth * 0.65)}px #000000`,
-              paintOrder: 'stroke fill',
-              textShadow: '0 2px 6px rgba(0,0,0,0.85)',
-            }}
-          >
-            Así se verán tus subtítulos
-          </span>
+        <div className="flex h-16 items-center justify-center overflow-hidden rounded-lg border border-white/[0.07] bg-gradient-to-b from-[#161B24] to-[#0B0E13] px-3 text-center">
+          {fontSize === 0 ? (
+            <span className="text-[11px] italic text-[#647084]">
+              Subtítulo oculto (0 px)
+            </span>
+          ) : (
+            <span
+              className="font-subtitle-preview leading-tight"
+              style={{
+                fontSize: `${Math.max(1, Math.min(44, Math.round(fontSize * 0.6)))}px`,
+                color: style.color,
+                WebkitTextStroke: `${Math.max(0, style.borderWidth * 0.65)}px #000000`,
+                paintOrder: 'stroke fill',
+                textShadow: '0 2px 6px rgba(0,0,0,0.85)',
+              }}
+            >
+              Así se verán tus subtítulos
+            </span>
+          )}
         </div>
       )}
 
-      {/* Font Size */}
+      {/* Font Size (0 px upwards, slider + numeric input) */}
       <div>
-        <div className="mb-1.5 flex items-center justify-between text-xs">
-          <span className="text-[#9AA4B2]">Tamaño de fuente</span>
-          <span className="font-mono text-[#E2E8F0]">{style.fontSize} px</span>
+        <div className="mb-1.5 flex items-center justify-between gap-2 text-xs">
+          <label htmlFor="subtitle-font-size-slider" className="text-[#9AA4B2]">
+            Tamaño de fuente (desde 0 px)
+          </label>
+          <div className="flex items-center gap-1">
+            <input
+              id="subtitle-font-size-number"
+              type="number"
+              min={0}
+              max={200}
+              step={1}
+              value={fontSize}
+              onChange={(e) => handleSizeInput(e.target.value)}
+              aria-label="Tamaño de fuente en píxeles"
+              className="w-16 rounded-md border border-white/12 bg-[#141820] px-2 py-0.5 text-right font-mono text-xs text-white focus:border-amber-500 focus:outline-none"
+            />
+            <span className="font-mono text-[11px] text-[#8C96A6]">px</span>
+          </div>
         </div>
         <input
+          id="subtitle-font-size-slider"
           type="range"
-          min={20}
-          max={64}
-          step={2}
-          value={style.fontSize}
+          min={0}
+          max={120}
+          step={1}
+          value={Math.min(120, fontSize)}
           onChange={(e) => update({ fontSize: Number(e.target.value) })}
           className="studio-slider w-full"
         />
+        <div className="mt-1 flex justify-between text-[10px] text-[#647084]">
+          <span>0 px</span>
+          <span>36 px</span>
+          <span>72 px</span>
+          <span>120 px+</span>
+        </div>
       </div>
 
       {/* Black Border Width */}
@@ -106,6 +149,20 @@ export function SubtitleStyleControls({ style, onChange, compact = false }) {
           </label>
         </div>
       </div>
+
+      {/* Progressive word-by-word sync toggle */}
+      <label className="flex cursor-pointer items-start gap-2.5 border-t border-white/[0.06] pt-2.5">
+        <input
+          id="chk-subtitle-word-sync"
+          type="checkbox"
+          checked={wordByWord}
+          onChange={(e) => update({ wordByWord: e.target.checked })}
+          className="mt-0.5 h-3.5 w-3.5 rounded border-white/20 accent-amber-500"
+        />
+        <span className="text-[11px] leading-snug text-[#C8D0DC]">
+          Sincronizar palabra por palabra al ritmo de la voz
+        </span>
+      </label>
     </div>
   )
 }

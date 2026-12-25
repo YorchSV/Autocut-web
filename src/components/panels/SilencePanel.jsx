@@ -100,7 +100,7 @@ export function SilencePanel({
 
         {isAnalyzing ? (
           <p className="py-4 text-center text-xs text-[#8C96A6]">
-            Decodificando pista de audio con Web Audio API...
+            Analizando pista de audio (Web Audio / streaming WORKERFS)...
           </p>
         ) : silenceAnalysis ? (
           <>
@@ -146,6 +146,23 @@ export function SilencePanel({
               </p>
             )}
           </>
+        ) : !disabled ? (
+          <div className="space-y-2.5 py-2 text-center">
+            <p className="text-xs text-[#9AA4B2]">
+              Video largo detectado: el análisis de silencios se ejecuta bajo demanda para no
+              consumir memoria al abrir el archivo.
+            </p>
+            <button
+              id="btn-analyze-audio-demand"
+              type="button"
+              disabled={isProcessing}
+              onClick={onReanalyze}
+              className="inline-flex items-center gap-1.5 rounded-lg border border-amber-500/40 bg-amber-500/15 px-3 py-1.5 text-xs font-semibold text-amber-200 transition-colors hover:bg-amber-500/25 disabled:opacity-40"
+            >
+              <RefreshCw className="h-3.5 w-3.5" />
+              Analizar audio ahora (modo bajo consumo)
+            </button>
+          </div>
         ) : (
           <p className="py-3 text-center text-xs text-[#7D8797]">
             Carga un video para detectar pausas automáticamente.

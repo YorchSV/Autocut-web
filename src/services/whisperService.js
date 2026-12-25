@@ -20,7 +20,10 @@ class WhisperService {
   /**
    * Runs local Whisper transcription on a 16kHz mono Float32Array inside a Web Worker.
    */
-  transcribe(audioFloat32, { model = 'Xenova/whisper-tiny', language = 'spanish', onProgress } = {}) {
+  transcribe(
+    audioFloat32,
+    { model = 'Xenova/whisper-tiny', language = 'spanish', wordTimestamps = true, onProgress } = {}
+  ) {
     const worker = this.ensureWorker()
     const jobId = ++this.jobSeq
 
@@ -43,6 +46,7 @@ class WhisperService {
           resolve({
             text: data.text,
             chunks: data.chunks,
+            wordLevel: Boolean(data.wordLevel),
           })
         } else if (data.type === 'error') {
           cleanup()
@@ -63,17 +67,23 @@ class WhisperService {
       worker.addEventListener('message', handleMessage)
       worker.addEventListener('error', handleError)
 
-      // Transfer buffer ownership to avoid duplicating memory
-      const copy = new Float32Array(audioFloat32)
+      // Transfer buffer ownership directly (avoid doubling RAM on 25-minute audio buffers)
+      const transferable =
+        audioFloat32.byteOffset === 0 &&
+        audioFloat32.byteLength === audioFloat32.buffer.byteLength
+          ? audioFloat32
+          : new Float32Array(audioFloat32)
+
       worker.postMessage(
         {
           type: 'transcribe',
           jobId,
-          audio: copy,
+          audio: transferable,
           model,
           language,
+          wordTimestamps,
         },
-        [copy.buffer]
+        [transferable.buffer]
       )
     })
   }

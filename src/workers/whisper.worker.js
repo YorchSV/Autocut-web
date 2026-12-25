@@ -4,6 +4,11 @@ import { env, pipeline } from '@huggingface/transformers'
 env.allowLocalModels = false
 env.useBrowserCache = true
 
+const SAMPLE_RATE = 16000
+// Transcribe long videos (e.g. 25+ minutes) in 90-second blocks so RAM stays low and UI gets live progress
+const LONG_AUDIO_BLOCK_SEC = 90
+const LONG_AUDIO_THRESHOLD_SEC = 120
+
 let activeModelId = null
 let transcriberPromise = null
 
@@ -37,8 +42,52 @@ async function getTranscriber(modelId, progressCallback) {
   return transcriberPromise
 }
 
+/**
+ * Runs Whisper on an audio slice, preferring word-level timestamps ('word') so captions
+ * appear at the exact moment each word is spoken, with graceful fallback to segment timestamps.
+ */
+async function transcribeSlice(transcriber, audioSlice, language, preferWordTimestamps = true) {
+  const baseOptions = {
+    task: 'transcribe',
+    chunk_length_s: 30,
+    stride_length_s: 5,
+  }
+
+  if (language && language !== 'auto') {
+    baseOptions.language = language
+  }
+
+  if (preferWordTimestamps) {
+    try {
+      const wordResult = await transcriber(audioSlice, {
+        ...baseOptions,
+        return_timestamps: 'word',
+      })
+      if (Array.isArray(wordResult?.chunks) && wordResult.chunks.length > 0) {
+        return {
+          text: wordResult.text || '',
+          chunks: wordResult.chunks,
+          wordLevel: true,
+        }
+      }
+    } catch (wordErr) {
+      console.warn('[Whisper Worker] Fallback a timestamps por segmento:', wordErr)
+    }
+  }
+
+  const segResult = await transcriber(audioSlice, {
+    ...baseOptions,
+    return_timestamps: true,
+  })
+  return {
+    text: segResult?.text || '',
+    chunks: Array.isArray(segResult?.chunks) ? segResult.chunks : [],
+    wordLevel: false,
+  }
+}
+
 self.addEventListener('message', async (event) => {
-  const { type, jobId, audio, model, language } = event.data || {}
+  const { type, jobId, audio, model, language, wordTimestamps = true } = event.data || {}
   if (type !== 'transcribe') return
 
   try {
@@ -92,32 +141,79 @@ self.addEventListener('message', async (event) => {
       }
     })
 
-    self.postMessage({
-      type: 'status',
-      jobId,
-      stage: 'transcribing',
-      message: 'Transcribiendo audio con Whisper local...',
-      progress: 50,
-    })
+    const totalSec = audio.length / SAMPLE_RATE
 
-    const options = {
-      task: 'transcribe',
-      chunk_length_s: 30,
-      stride_length_s: 5,
-      return_timestamps: true,
+    // Short / medium audio (<= 2 minutes): single pass
+    if (totalSec <= LONG_AUDIO_THRESHOLD_SEC) {
+      self.postMessage({
+        type: 'status',
+        jobId,
+        stage: 'transcribing',
+        message: wordTimestamps
+          ? 'Transcribiendo con sincronización palabra por palabra...'
+          : 'Transcribiendo audio con Whisper local...',
+        progress: 50,
+      })
+
+      const res = await transcribeSlice(transcriber, audio, language, wordTimestamps)
+      self.postMessage({
+        type: 'complete',
+        jobId,
+        text: res.text,
+        chunks: res.chunks,
+        wordLevel: res.wordLevel,
+      })
+      return
     }
 
-    if (language && language !== 'auto') {
-      options.language = language
-    }
+    // Long audio (> 2 minutes, e.g. 25-minute video): process in 90-second blocks with live progress
+    const blockSamples = LONG_AUDIO_BLOCK_SEC * SAMPLE_RATE
+    const totalBlocks = Math.ceil(audio.length / blockSamples)
+    const allChunks = []
+    const textParts = []
+    let anyWordLevel = false
 
-    const result = await transcriber(audio, options)
+    for (let b = 0; b < totalBlocks; b += 1) {
+      const startSample = b * blockSamples
+      const endSample = Math.min(audio.length, startSample + blockSamples)
+      const offsetSec = startSample / SAMPLE_RATE
+      const blockAudio = audio.subarray(startSample, endSample)
+
+      const pct = Math.min(98, Math.round(((b + 0.5) / totalBlocks) * 100))
+      const mins = Math.floor(offsetSec / 60)
+      const secs = Math.floor(offsetSec % 60)
+      const timeLabel = `${String(mins).padStart(2, '0')}:${String(secs).padStart(2, '0')}`
+
+      self.postMessage({
+        type: 'progress',
+        jobId,
+        stage: 'transcribing',
+        progress: pct,
+        message: `Transcribiendo bloque ${b + 1}/${totalBlocks} (${timeLabel})...`,
+      })
+
+      const res = await transcribeSlice(transcriber, blockAudio, language, wordTimestamps)
+      if (res.wordLevel) anyWordLevel = true
+      if (res.text) textParts.push(res.text.trim())
+
+      for (const ch of res.chunks) {
+        const rawStart = Array.isArray(ch?.timestamp) ? ch.timestamp[0] : 0
+        const rawEnd = Array.isArray(ch?.timestamp) ? ch.timestamp[1] : null
+        const absStart = Number.isFinite(rawStart) ? offsetSec + rawStart : offsetSec
+        const absEnd = Number.isFinite(rawEnd) ? offsetSec + rawEnd : null
+        allChunks.push({
+          ...ch,
+          timestamp: [Number(absStart.toFixed(3)), absEnd !== null ? Number(absEnd.toFixed(3)) : null],
+        })
+      }
+    }
 
     self.postMessage({
       type: 'complete',
       jobId,
-      text: result?.text || '',
-      chunks: Array.isArray(result?.chunks) ? result.chunks : [],
+      text: textParts.join(' '),
+      chunks: allChunks,
+      wordLevel: anyWordLevel,
     })
   } catch (error) {
     self.postMessage({

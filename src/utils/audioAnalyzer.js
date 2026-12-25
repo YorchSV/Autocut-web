@@ -1,9 +1,16 @@
+import { ffmpegService } from '../services/ffmpegService'
+
 /**
- * Web Audio API utilities for silence detection (Jump Cuts) and 16kHz mono extraction for Whisper.
+ * Web Audio API + FFmpeg WORKERFS streaming utilities for silence detection (Jump Cuts)
+ * and 16kHz mono extraction for Whisper — supporting both short clips and long 25+ min videos.
  */
 
 const WINDOW_DURATION_SEC = 0.02 // 20ms RMS analysis windows
 const SPEECH_PADDING_SEC = 0.08 // Preserve natural attack/release around speech
+
+// Above 35 MB (e.g. 10-30+ minute videos), avoid loading the full file into AudioContext.decodeAudioData
+// and instead stream-extract lightweight mono PCM directly via FFmpeg WORKERFS.
+export const LARGE_VIDEO_BYTES = 35 * 1024 * 1024
 
 /**
  * Decodes audio track from a video File or Blob using Web Audio API.
@@ -49,13 +56,59 @@ function mixToMono(audioBuffer) {
 }
 
 /**
- * Analyzes an AudioBuffer to detect speech blocks vs silence ranges
- * given a dBFS threshold and minimum silence duration in seconds.
+ * Smart audio decoder for silence analysis:
+ * - Short/small files (<= 35 MB): fast Web Audio API decoding with automatic FFmpeg WORKERFS fallback.
+ * - Large/long files (> 35 MB, e.g. 25-min videos): streams 8kHz mono PCM directly via FFmpeg WORKERFS
+ *   to keep RAM minimal and prevent browser OOM crashes.
  */
-export function analyzeSilences(audioBuffer, thresholdDb = -30, minSilenceDuration = 0.5) {
-  const sampleRate = audioBuffer.sampleRate
-  const totalDuration = audioBuffer.duration
-  const mono = mixToMono(audioBuffer)
+export async function decodeAudioForAnalysis(blob, onProgress = null) {
+  if (!blob) throw new Error('No hay archivo de video para analizar.')
+
+  if (blob.size <= LARGE_VIDEO_BYTES) {
+    try {
+      const audioBuffer = await decodeAudioFromBlob(blob)
+      const mono = mixToMono(audioBuffer)
+      return {
+        samples: mono,
+        sampleRate: audioBuffer.sampleRate,
+        duration: audioBuffer.duration,
+        source: 'webaudio',
+      }
+    } catch (webAudioErr) {
+      console.warn('[AutoCut] Web Audio decode falló, usando FFmpeg WORKERFS:', webAudioErr)
+    }
+  }
+
+  // Streaming low-RAM extraction via FFmpeg WORKERFS (8kHz mono is ~48 MB for 25 full minutes)
+  const pcm = await ffmpegService.extractMonoPcm(blob, 8000, onProgress)
+  return {
+    samples: pcm.samples,
+    sampleRate: pcm.sampleRate,
+    duration: pcm.duration,
+    source: 'ffmpeg-workerfs',
+  }
+}
+
+/**
+ * Analyzes an AudioBuffer OR a normalized mono PCM object ({ samples, sampleRate, duration })
+ * to detect speech blocks vs silence ranges given a dBFS threshold and minimum silence duration.
+ */
+export function analyzeSilences(audioSource, thresholdDb = -30, minSilenceDuration = 0.5) {
+  let mono
+  let sampleRate
+  let totalDuration
+
+  if (audioSource && audioSource.samples instanceof Float32Array) {
+    mono = audioSource.samples
+    sampleRate = audioSource.sampleRate
+    totalDuration = audioSource.duration || mono.length / Math.max(1, sampleRate)
+  } else if (audioSource && typeof audioSource.getChannelData === 'function') {
+    mono = mixToMono(audioSource)
+    sampleRate = audioSource.sampleRate
+    totalDuration = audioSource.duration
+  } else {
+    throw new Error('Fuente de audio inválida para el análisis de silencios.')
+  }
 
   const windowSize = Math.max(1, Math.floor(sampleRate * WINDOW_DURATION_SEC))
   const totalWindows = Math.ceil(mono.length / windowSize)
@@ -172,21 +225,30 @@ export function analyzeSilences(audioBuffer, thresholdDb = -30, minSilenceDurati
 /**
  * Extracts and resamples audio from a video File or Blob into a 16kHz mono Float32Array
  * suitable for local Whisper transcription via @huggingface/transformers.
+ * Uses FFmpeg WORKERFS streaming automatically for large/long videos (> 35 MB) or if Web Audio fails.
  */
-export async function extractAudio16kMono(blob) {
+export async function extractAudio16kMono(blob, onProgress = null) {
   const TARGET_SAMPLE_RATE = 16000
-  const decoded = await decodeAudioFromBlob(blob)
 
-  const targetLength = Math.max(1, Math.ceil(decoded.duration * TARGET_SAMPLE_RATE))
-  const offlineCtx = new OfflineAudioContext(1, targetLength, TARGET_SAMPLE_RATE)
+  if (blob.size <= LARGE_VIDEO_BYTES) {
+    try {
+      const decoded = await decodeAudioFromBlob(blob)
+      const targetLength = Math.max(1, Math.ceil(decoded.duration * TARGET_SAMPLE_RATE))
+      const offlineCtx = new OfflineAudioContext(1, targetLength, TARGET_SAMPLE_RATE)
 
-  const source = offlineCtx.createBufferSource()
-  source.buffer = decoded
-  source.connect(offlineCtx.destination)
-  source.start(0)
+      const source = offlineCtx.createBufferSource()
+      source.buffer = decoded
+      source.connect(offlineCtx.destination)
+      source.start(0)
 
-  const renderedBuffer = await offlineCtx.startRendering()
-  // Copy into a standalone Float32Array so it can be safely transferred to the Web Worker
-  const channelData = renderedBuffer.getChannelData(0)
-  return new Float32Array(channelData)
+      const renderedBuffer = await offlineCtx.startRendering()
+      const channelData = renderedBuffer.getChannelData(0)
+      return new Float32Array(channelData)
+    } catch (webAudioErr) {
+      console.warn('[AutoCut] Web Audio 16kHz falló, usando FFmpeg WORKERFS:', webAudioErr)
+    }
+  }
+
+  const pcm = await ffmpegService.extractMonoPcm(blob, TARGET_SAMPLE_RATE, onProgress)
+  return pcm.samples
 }

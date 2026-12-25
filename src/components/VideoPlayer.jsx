@@ -1,4 +1,4 @@
-import { useMemo, useState } from 'react'
+import { useEffect, useMemo, useState } from 'react'
 import {
   Play,
   Pause,
@@ -10,6 +10,7 @@ import {
   Maximize2,
 } from 'lucide-react'
 import { formatTime } from '../utils/time'
+import { getSubtitleWords } from '../utils/subtitles'
 
 export function VideoPlayer({
   videoRef,
@@ -32,14 +33,50 @@ export function VideoPlayer({
   const [isPlaying, setIsPlaying] = useState(false)
   const [isMuted, setIsMuted] = useState(false)
   const [volume, setVolume] = useState(1)
+  const [smoothTime, setSmoothTime] = useState(currentTime)
 
-  const activeSubtitle = useMemo(() => {
+  // 60fps playhead sync while playing so word-by-word subtitles appear with zero lag
+  useEffect(() => {
+    if (!isPlaying) return undefined
+    let rafId = 0
+    const tick = () => {
+      const el = videoRef.current
+      if (el) {
+        setSmoothTime(el.currentTime)
+      }
+      rafId = requestAnimationFrame(tick)
+    }
+    rafId = requestAnimationFrame(tick)
+    return () => cancelAnimationFrame(rafId)
+  }, [isPlaying, videoRef])
+
+  const displayTime = isPlaying ? smoothTime : currentTime
+
+  const activeCaption = useMemo(() => {
     if (!showLiveSubtitles || !subtitles?.length) return null
-    return (
-      subtitles.find((s) => currentTime >= s.start && currentTime <= s.end && s.text.trim()) ||
-      null
+    const sub = subtitles.find(
+      (s) => displayTime >= s.start && displayTime <= s.end && s.text && s.text.trim()
     )
-  }, [showLiveSubtitles, subtitles, currentTime])
+    if (!sub) return null
+
+    const wordByWord = subtitleStyle?.wordByWord !== false
+    if (!wordByWord) {
+      return { text: sub.text.trim(), words: null }
+    }
+
+    const words = getSubtitleWords(sub)
+    if (words.length <= 1) {
+      return { text: sub.text.trim(), words: null }
+    }
+
+    // Reveal each word at the exact moment it is spoken
+    const spokenWords = words.filter((w) => displayTime >= w.start - 0.03)
+    const visibleWords = spokenWords.length > 0 ? spokenWords : [words[0]]
+    return {
+      text: visibleWords.map((w) => w.text).join(' '),
+      words: visibleWords,
+    }
+  }, [showLiveSubtitles, subtitles, displayTime, subtitleStyle?.wordByWord])
 
   const togglePlay = () => {
     const el = videoRef.current
@@ -56,6 +93,7 @@ export function VideoPlayer({
     if (!el) return
     const next = Math.max(0, Math.min(duration || 0, el.currentTime + delta))
     el.currentTime = next
+    setSmoothTime(next)
     onTimeUpdate(next)
   }
 
@@ -64,6 +102,7 @@ export function VideoPlayer({
     if (!el) return
     const clamped = Math.max(0, Math.min(duration || 0, time))
     el.currentTime = clamped
+    setSmoothTime(clamped)
     onTimeUpdate(clamped)
   }
 
@@ -84,15 +123,19 @@ export function VideoPlayer({
     setIsMuted(val === 0)
   }
 
-  const progressPct = duration > 0 ? Math.min(100, (currentTime / duration) * 100) : 0
+  const progressPct = duration > 0 ? Math.min(100, (displayTime / duration) * 100) : 0
   const isPortrait = videoDims.height > videoDims.width
 
-  // Scale preview font size proportionally to match rendered video output
-  const previewFontPx = Math.max(
-    14,
-    Math.min(34, Math.round((subtitleStyle?.fontSize || 34) * (isPortrait ? 0.56 : 0.62)))
-  )
-  const previewBorder = Math.max(1, Math.round((subtitleStyle?.borderWidth ?? 3) * 0.65))
+  // Scale preview font size cleanly from 0 px upwards without artificial minimum clamps
+  const rawFontSize = Number.isFinite(Number(subtitleStyle?.fontSize))
+    ? Math.max(0, Number(subtitleStyle.fontSize))
+    : 36
+  const previewFontPx =
+    rawFontSize === 0
+      ? 0
+      : Math.max(1, Math.min(72, Math.round(rawFontSize * (isPortrait ? 0.56 : 0.62))))
+  const previewBorder =
+    rawFontSize === 0 ? 0 : Math.max(0, Number(((subtitleStyle?.borderWidth ?? 3) * 0.65).toFixed(1)))
 
   return (
     <div className="flex min-h-0 min-w-0 flex-1 flex-col overflow-auto bg-[#090B0E]">
@@ -134,7 +177,11 @@ export function VideoPlayer({
             onPlay={() => setIsPlaying(true)}
             onPause={() => setIsPlaying(false)}
             onEnded={() => setIsPlaying(false)}
-            onTimeUpdate={(e) => onTimeUpdate(e.currentTarget.currentTime)}
+            onTimeUpdate={(e) => {
+              const t = e.currentTarget.currentTime
+              setSmoothTime(t)
+              onTimeUpdate(t)
+            }}
             onLoadedMetadata={(e) => {
               const v = e.currentTarget
               onLoadedMetadata({
@@ -146,8 +193,8 @@ export function VideoPlayer({
             className="max-h-[calc(100vh-250px)] w-auto max-w-full cursor-pointer object-contain"
           />
 
-          {/* Live caption overlay preview (before burning) */}
-          {activeSubtitle && (
+          {/* Live synchronized caption overlay preview (before burning) */}
+          {activeCaption && previewFontPx > 0 && (
             <div className="pointer-events-none absolute inset-x-4 bottom-8 flex justify-center text-center">
               <span
                 className="font-subtitle-preview max-w-[90%] leading-tight whitespace-pre-wrap"
@@ -159,7 +206,7 @@ export function VideoPlayer({
                   textShadow: '0 2px 6px rgba(0,0,0,0.85)',
                 }}
               >
-                {activeSubtitle.text}
+                {activeCaption.text}
               </span>
             </div>
           )}
@@ -175,7 +222,7 @@ export function VideoPlayer({
             aria-label="Línea de tiempo del video"
             aria-valuemin={0}
             aria-valuemax={duration || 0}
-            aria-valuenow={currentTime}
+            aria-valuenow={displayTime}
             tabIndex={0}
             onClick={(e) => {
               if (!duration) return
@@ -240,7 +287,11 @@ export function VideoPlayer({
               title={isPlaying ? 'Pausar' : 'Reproducir'}
               className="flex h-9 w-9 items-center justify-center rounded-lg bg-amber-500 text-[#090B0E] transition-colors hover:bg-amber-400 disabled:opacity-40"
             >
-              {isPlaying ? <Pause className="h-4 w-4 fill-current" /> : <Play className="h-4 w-4 fill-current ml-0.5" />}
+              {isPlaying ? (
+                <Pause className="h-4 w-4 fill-current" />
+              ) : (
+                <Play className="h-4 w-4 fill-current ml-0.5" />
+              )}
             </button>
 
             <button
@@ -262,7 +313,7 @@ export function VideoPlayer({
             </button>
 
             <div className="ml-2 flex items-baseline gap-1 font-mono text-xs tabular-nums">
-              <span className="font-semibold text-white">{formatTime(currentTime)}</span>
+              <span className="font-semibold text-white">{formatTime(displayTime)}</span>
               <span className="text-[#647084]">/</span>
               <span className="text-[#9AA4B2]">{formatTime(duration)}</span>
             </div>

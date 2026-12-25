@@ -16,8 +16,9 @@ import { ffmpegService } from './services/ffmpegService'
 import { whisperService } from './services/whisperService'
 import {
   analyzeSilences,
-  decodeAudioFromBlob,
+  decodeAudioForAnalysis,
   extractAudio16kMono,
+  LARGE_VIDEO_BYTES,
 } from './utils/audioAnalyzer'
 import { chunksToSubtitles, generateSrt } from './utils/subtitles'
 import {
@@ -85,6 +86,7 @@ export default function App() {
 
   // Tool 1: Trim
   const [trimRange, setTrimRange] = useState({ start: 0, end: 0 })
+  const [trimFastCopy, setTrimFastCopy] = useState(false)
 
   // Tool 2: Silence Detection
   const [thresholdDb, setThresholdDb] = useState(-30)
@@ -104,6 +106,7 @@ export default function App() {
     fontSize: 36,
     color: '#FFFFFF',
     borderWidth: 3,
+    wordByWord: true,
   })
 
   // Tool 5: Auto-Short 1-Click Pipeline
@@ -216,15 +219,21 @@ export default function App() {
     }
   }, [])
 
-  // Decode & analyze audio for the currently active video blob
+  // Decode & analyze audio for the currently active video blob (supports 25+ min videos via WORKERFS)
   const decodeAndAnalyzeBlob = useCallback(
     async (blob, db = thresholdDb, minDur = minSilenceDuration) => {
       if (!blob) return null
       setIsAnalyzingAudio(true)
       try {
-        const audioBuffer = await decodeAudioFromBlob(blob)
-        decodedAudioBufferRef.current = audioBuffer
-        const result = analyzeSilences(audioBuffer, db, minDur)
+        const audioData = await decodeAudioForAnalysis(blob, (pct) => {
+          setStatus({
+            phase: 'audio_analysis',
+            progress: pct,
+            message: `Extrayendo audio en modo bajo consumo (${pct}%)...`,
+          })
+        })
+        decodedAudioBufferRef.current = audioData
+        const result = analyzeSilences(audioData, db, minDur)
         setSilenceAnalysis(result)
         return result
       } catch (err) {
@@ -239,7 +248,7 @@ export default function App() {
     [thresholdDb, minSilenceDuration]
   )
 
-  // Re-compute silence segments instantaneously from cached AudioBuffer when sliders move
+  // Re-compute silence segments instantaneously from cached mono PCM when sliders move
   useEffect(() => {
     const cached = decodedAudioBufferRef.current
     if (!cached) return
@@ -247,13 +256,15 @@ export default function App() {
     setSilenceAnalysis(updated)
   }, [thresholdDb, minSilenceDuration])
 
-  // Handle user uploading or dropping a new video file
+  // Handle user uploading or dropping a new video file (instant open for 25+ minute videos!)
   const handleFileSelected = useCallback(
     async (file) => {
       setErrorBanner(null)
       setIsPausedForReview(false)
       setPipelineSteps(null)
       pendingAutoShortBlobRef.current = null
+      decodedAudioBufferRef.current = null
+      setSilenceAnalysis(null)
 
       if (originalUrlRef.current) {
         URL.revokeObjectURL(originalUrlRef.current)
@@ -277,6 +288,19 @@ export default function App() {
       setDuration(0)
       setTrimRange({ start: 0, end: 0 })
 
+      const isLargeVideo = file.size > LARGE_VIDEO_BYTES
+      setTrimFastCopy(isLargeVideo)
+
+      if (isLargeVideo) {
+        // Large/long video (e.g. 25+ min): open immediately without blocking RAM on Web Audio decode
+        setStatus({
+          phase: 'idle',
+          progress: 0,
+          message: `Video largo cargado (${file.name} · ${formatFileSize(file.size)}) en modo bajo consumo (WORKERFS).`,
+        })
+        return
+      }
+
       setStatus({
         phase: 'audio_analysis',
         progress: 35,
@@ -297,6 +321,9 @@ export default function App() {
   const handleLoadedMetadata = useCallback(({ duration: dur, width, height }) => {
     setDuration(dur)
     setVideoDims({ width, height })
+    if (dur >= 180) {
+      setTrimFastCopy(true)
+    }
     setTrimRange((prev) => {
       if (prev.end <= 0 || prev.end > dur) {
         return { start: 0, end: Number(dur.toFixed(2)) }
@@ -319,6 +346,8 @@ export default function App() {
     setIsPausedForReview(false)
     setPipelineSteps(null)
     pendingAutoShortBlobRef.current = null
+    decodedAudioBufferRef.current = null
+    setSilenceAnalysis(null)
 
     if (processedUrlRef.current) {
       URL.revokeObjectURL(processedUrlRef.current)
@@ -329,7 +358,9 @@ export default function App() {
     setSubtitlesBurned(false)
     setCurrentTime(0)
 
-    await decodeAndAnalyzeBlob(originalFile, thresholdDb, minSilenceDuration)
+    if (originalFile.size <= LARGE_VIDEO_BYTES) {
+      await decodeAndAnalyzeBlob(originalFile, thresholdDb, minSilenceDuration)
+    }
     setStatus({
       phase: 'idle',
       progress: 0,
@@ -352,7 +383,7 @@ export default function App() {
     setTimeout(() => URL.revokeObjectURL(url), 1000)
   }, [processedBlob, originalFile])
 
-  // Tool 1: Trim
+  // Tool 1: Trim (supports fast stream-copy mode for 25+ minute videos)
   const handleExportTrim = useCallback(async () => {
     if (!activeBlob) return
     setErrorBanner(null)
@@ -361,17 +392,27 @@ export default function App() {
       setStatus({
         phase: 'rendering',
         progress: 5,
-        message: 'Recortando segmento exacto con FFmpeg.wasm...',
+        message: trimFastCopy
+          ? 'Recortando segmento en modo ultrarrápido (-c copy)...'
+          : 'Recortando segmento exacto con FFmpeg.wasm...',
       })
-      const outBlob = await ffmpegService.trimVideo(activeBlob, trimRange, (pct) => {
-        setStatus({
-          phase: 'rendering',
-          progress: pct,
-          message: `Renderizando recorte (${pct}%)...`,
-        })
-      })
+      const outBlob = await ffmpegService.trimVideo(
+        activeBlob,
+        { ...trimRange, fastCopy: trimFastCopy },
+        (pct) => {
+          setStatus({
+            phase: 'rendering',
+            progress: pct,
+            message: `Renderizando recorte (${pct}%)...`,
+          })
+        }
+      )
       commitProcessedOutput(outBlob)
-      await decodeAndAnalyzeBlob(outBlob, thresholdDb, minSilenceDuration)
+      decodedAudioBufferRef.current = null
+      setSilenceAnalysis(null)
+      if (outBlob.size <= LARGE_VIDEO_BYTES) {
+        await decodeAndAnalyzeBlob(outBlob, thresholdDb, minSilenceDuration)
+      }
       setStatus({
         phase: 'idle',
         progress: 100,
@@ -383,7 +424,15 @@ export default function App() {
     } finally {
       setIsProcessing(false)
     }
-  }, [activeBlob, trimRange, commitProcessedOutput, decodeAndAnalyzeBlob, thresholdDb, minSilenceDuration])
+  }, [
+    activeBlob,
+    trimRange,
+    trimFastCopy,
+    commitProcessedOutput,
+    decodeAndAnalyzeBlob,
+    thresholdDb,
+    minSilenceDuration,
+  ])
 
   // Tool 2: Silence Removal (Jump Cuts)
   const handleApplyJumpCuts = useCallback(async () => {
@@ -408,7 +457,11 @@ export default function App() {
         }
       )
       commitProcessedOutput(outBlob)
-      await decodeAndAnalyzeBlob(outBlob, thresholdDb, minSilenceDuration)
+      decodedAudioBufferRef.current = null
+      setSilenceAnalysis(null)
+      if (outBlob.size <= LARGE_VIDEO_BYTES) {
+        await decodeAndAnalyzeBlob(outBlob, thresholdDb, minSilenceDuration)
+      }
       setStatus({
         phase: 'idle',
         progress: 100,
@@ -459,7 +512,7 @@ export default function App() {
     }
   }, [activeBlob, verticalMode, commitProcessedOutput])
 
-  // Tool 4A: Transcribe with local Whisper Web Worker
+  // Tool 4A: Transcribe with local Whisper Web Worker (word-level voice sync + 90s streaming blocks for 25+ min videos)
   const handleTranscribeWhisper = useCallback(async () => {
     if (!activeBlob) return
     setErrorBanner(null)
@@ -467,10 +520,20 @@ export default function App() {
     try {
       setStatus({
         phase: 'audio_analysis',
-        progress: 15,
-        message: 'Extrayendo audio a 16kHz mono con Web Audio API...',
+        progress: 10,
+        message:
+          activeBlob.size > LARGE_VIDEO_BYTES
+            ? 'Extrayendo audio 16kHz en streaming WORKERFS (video largo)...'
+            : 'Extrayendo audio a 16kHz mono...',
       })
-      const audio16k = await extractAudio16kMono(activeBlob)
+      const audio16k = await extractAudio16kMono(activeBlob, (pct) => {
+        setStatus({
+          phase: 'audio_analysis',
+          progress: pct,
+          message: `Extrayendo audio 16kHz (${pct}%)...`,
+        })
+      })
+      const audioDur = audio16k.length / 16000
 
       setStatus({
         phase: 'whisper_download',
@@ -481,6 +544,7 @@ export default function App() {
       const result = await whisperService.transcribe(audio16k, {
         model: whisperModel,
         language: whisperLanguage,
+        wordTimestamps: true,
         onProgress: ({ stage, progress, message }) => {
           setStatus({
             phase: stage === 'transcribing' ? 'whisper_transcribe' : 'whisper_download',
@@ -490,7 +554,9 @@ export default function App() {
         },
       })
 
-      const parsed = chunksToSubtitles(result.chunks, duration)
+      const parsed = chunksToSubtitles(result.chunks, duration || audioDur, {
+        wordLevel: result.wordLevel,
+      })
       setSubtitles(parsed)
       setSubtitlesBurned(false)
 
@@ -499,7 +565,7 @@ export default function App() {
         progress: 100,
         message:
           parsed.length > 0
-            ? `Transcripción completada: ${parsed.length} subtítulos listos.`
+            ? `Transcripción sincronizada: ${parsed.length} bloques listos al ritmo de la voz.`
             : 'Whisper no detectó voz en el audio.',
       })
     } catch (err) {
@@ -673,11 +739,18 @@ export default function App() {
           setStatus({
             phase: 'audio_analysis',
             progress: 15,
-            message: 'Paso 1/3: Analizando silencios con Web Audio API...',
+            message: 'Paso 1/3: Analizando silencios (Web Audio / WORKERFS)...',
           })
-          const audioBuf = await decodeAudioFromBlob(originalFile)
-          decodedAudioBufferRef.current = audioBuf
-          const analysis = analyzeSilences(audioBuf, thresholdDb, minSilenceDuration)
+          const audioData = await decodeAudioForAnalysis(originalFile, (pct) => {
+            updateStep(1, 'running', `Audio ${pct}%`)
+            setStatus({
+              phase: 'audio_analysis',
+              progress: pct,
+              message: `Paso 1/3: Extrayendo audio en streaming (${pct}%)...`,
+            })
+          })
+          decodedAudioBufferRef.current = audioData
+          const analysis = analyzeSilences(audioData, thresholdDb, minSilenceDuration)
           setSilenceAnalysis(analysis)
 
           if (analysis.segments.length === 0) {
@@ -722,19 +795,27 @@ export default function App() {
           message: 'Paso 2/3: Extrayendo audio 16kHz del video ya recortado...',
         })
 
-        const cutAudio16k = await extractAudio16kMono(workingBlob)
+        const cutAudio16k = await extractAudio16kMono(workingBlob, (pct) => {
+          updateStep(2, 'running', `Audio ${pct}%`)
+          setStatus({
+            phase: 'audio_analysis',
+            progress: pct,
+            message: `Paso 2/3: Extrayendo audio 16kHz (${pct}%)...`,
+          })
+        })
         const cutDuration = cutAudio16k.length / 16000
 
         updateStep(2, 'running', 'Whisper IA...')
         const result = await whisperService.transcribe(cutAudio16k, {
           model: whisperModel,
           language: whisperLanguage,
+          wordTimestamps: true,
           onProgress: ({ stage, progress, message }) => {
             const pct = Math.round(progress ?? 50)
             updateStep(
               2,
               'running',
-              stage === 'transcribing' ? 'Transcribiendo...' : `Descarga ${pct}%`
+              stage === 'transcribing' ? `${pct}%` : `Descarga ${pct}%`
             )
             setStatus({
               phase: stage === 'transcribing' ? 'whisper_transcribe' : 'whisper_download',
@@ -744,7 +825,9 @@ export default function App() {
           },
         })
 
-        const syncedSubtitles = chunksToSubtitles(result.chunks, cutDuration)
+        const syncedSubtitles = chunksToSubtitles(result.chunks, cutDuration, {
+          wordLevel: result.wordLevel,
+        })
         setSubtitles(syncedSubtitles)
         setSubtitlesBurned(false)
         updateStep(2, 'done', `${syncedSubtitles.length} líneas`)
@@ -931,7 +1014,13 @@ export default function App() {
         progress: 15,
         message: 'Extrayendo audio a 16kHz del video original para localizar escenas...',
       })
-      const audio16k = await extractAudio16kMono(originalFile)
+      const audio16k = await extractAudio16kMono(originalFile, (pct) => {
+        setStatus({
+          phase: 'audio_analysis',
+          progress: pct,
+          message: `Extrayendo audio 16kHz del video (${pct}%)...`,
+        })
+      })
       const audioDuration = audio16k.length / 16000
 
       setStatus({
@@ -943,6 +1032,7 @@ export default function App() {
       const result = await whisperService.transcribe(audio16k, {
         model: whisperModel,
         language: whisperLanguage,
+        wordTimestamps: false,
         onProgress: ({ stage, progress, message }) => {
           setStatus({
             phase: stage === 'transcribing' ? 'whisper_transcribe' : 'whisper_download',
@@ -1024,9 +1114,13 @@ export default function App() {
           subtitles: jsonSubtitles,
           srtContent: jsonSrt,
           subtitleStyle: {
-            fontSize: project.subtitle_style.fontSize || subtitleStyle.fontSize,
+            fontSize:
+              project.subtitle_style.fontSize !== undefined
+                ? project.subtitle_style.fontSize
+                : subtitleStyle.fontSize,
             color: project.subtitle_style.color || subtitleStyle.color,
             borderWidth: project.subtitle_style.borderWidth ?? subtitleStyle.borderWidth,
+            wordByWord: subtitleStyle.wordByWord,
           },
         },
         (pct) => {
@@ -1293,6 +1387,8 @@ export default function App() {
                 currentTime={currentTime}
                 trimRange={trimRange}
                 onTrimRangeChange={setTrimRange}
+                fastCopy={trimFastCopy}
+                onFastCopyChange={setTrimFastCopy}
                 onSeek={handleSeek}
                 onExportTrim={handleExportTrim}
                 disabled={toolsDisabled}

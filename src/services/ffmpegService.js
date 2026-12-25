@@ -1,10 +1,12 @@
 import { FFmpeg } from '@ffmpeg/ffmpeg'
 import { fetchFile } from '@ffmpeg/util'
-import { wrapSubtitleLines } from '../utils/subtitles'
+import { getSubtitleWords, wrapSubtitleLines } from '../utils/subtitles'
 
 const FONT_MEMFS_NAME = 'Roboto-Bold.ttf'
 const FONT_RELATIVE_PATH = './fonts/Roboto-Bold.ttf'
+const WORKERFS_MOUNT_DIR = '/work'
 const LOAD_TIMEOUT_MS = 20000
+const MAX_PROGRESSIVE_WORD_EVENTS = 420
 
 const fetchAsBlobURL = async (relativePath, mimeType) => {
   const res = await fetch(relativePath)
@@ -13,6 +15,67 @@ const fetchAsBlobURL = async (relativePath, mimeType) => {
   }
   const buffer = await res.arrayBuffer()
   return URL.createObjectURL(new Blob([buffer], { type: mimeType }))
+}
+
+/**
+ * Expands subtitle blocks into timed caption events.
+ * When `wordByWord` is enabled (default), each word appears progressively at the exact moment spoken.
+ * For ultra-long videos (>420 word steps), automatically falls back to tight synchronized phrase blocks
+ * so the FFmpeg filtergraph stays fast and within browser WASM memory limits.
+ */
+function expandSubtitleEvents(validSubs, { wordByWord = true } = {}) {
+  if (!wordByWord) {
+    return validSubs.map((sub) => ({
+      start: Math.max(0, Number(sub.start) || 0),
+      end: Math.max((Number(sub.start) || 0) + 0.1, Number(sub.end) || (Number(sub.start) || 0) + 1),
+      text: sub.text.trim(),
+    }))
+  }
+
+  const expanded = []
+  for (const sub of validSubs) {
+    const words = getSubtitleWords(sub)
+    if (words.length <= 1) {
+      expanded.push({
+        start: Math.max(0, Number(sub.start) || 0),
+        end: Math.max((Number(sub.start) || 0) + 0.1, Number(sub.end) || (Number(sub.start) || 0) + 1),
+        text: sub.text.trim(),
+      })
+      continue
+    }
+
+    const subEnd = Math.max(Number(sub.end) || words[words.length - 1].end, words[words.length - 1].end)
+    for (let i = 0; i < words.length; i += 1) {
+      const stepStart = Math.max(0, words[i].start)
+      const nextStart = i + 1 < words.length ? words[i + 1].start : subEnd
+      const stepEnd = Math.max(stepStart + 0.05, nextStart)
+      expanded.push({
+        start: stepStart,
+        end: stepEnd,
+        text: words
+          .slice(0, i + 1)
+          .map((w) => w.text)
+          .join(' '),
+      })
+    }
+
+    if (expanded.length > MAX_PROGRESSIVE_WORD_EVENTS) {
+      // Long video safety valve: keep tight synchronized micro-phrases without overloading filtergraph
+      return validSubs.map((s) => ({
+        start: Math.max(0, Number(s.start) || 0),
+        end: Math.max((Number(s.start) || 0) + 0.1, Number(s.end) || (Number(s.start) || 0) + 1),
+        text: s.text.trim(),
+      }))
+    }
+  }
+
+  return expanded
+}
+
+function normalizeFontSize(rawValue, fallback = 36) {
+  const num = Number(rawValue)
+  if (!Number.isFinite(num)) return fallback
+  return Math.max(0, Math.min(200, Math.round(num)))
 }
 
 class FFmpegService {
@@ -209,14 +272,71 @@ class FFmpegService {
   }
 
   /**
-   * Executes an FFmpeg job with automatic progress tracking and MEMFS cleanup.
+   * Mounts a File/Blob via WORKERFS (zero MEMFS RAM duplication — enables 25+ minute / 1GB+ videos)
+   * with automatic fallback to MEMFS writeFile if WORKERFS is unavailable.
    */
-  async runJob({ inputBlob, extraFiles = [], args, outputName = 'output.mp4', onProgress }) {
+  async mountInputBlob(inputBlob, inputName) {
+    try {
+      try {
+        await this.ffmpeg.createDir(WORKERFS_MOUNT_DIR)
+      } catch {
+        // Directory may already exist
+      }
+      try {
+        await this.ffmpeg.unmount(WORKERFS_MOUNT_DIR)
+      } catch {
+        // Not mounted yet
+      }
+
+      const mountOptions =
+        typeof File !== 'undefined' && inputBlob instanceof File
+          ? { files: [inputBlob] }
+          : { blobs: [{ name: inputName, data: inputBlob }] }
+      const mountedFileName =
+        typeof File !== 'undefined' && inputBlob instanceof File ? inputBlob.name : inputName
+
+      await this.ffmpeg.mount('WORKERFS', mountOptions, WORKERFS_MOUNT_DIR)
+      return {
+        inputPath: `${WORKERFS_MOUNT_DIR}/${mountedFileName}`,
+        mounted: true,
+      }
+    } catch (mountErr) {
+      console.warn('[FFmpeg.wasm] WORKERFS mount fallback a MEMFS:', mountErr)
+      await this.ffmpeg.writeFile(inputName, await fetchFile(inputBlob))
+      return {
+        inputPath: inputName,
+        mounted: false,
+      }
+    }
+  }
+
+  async unmountInput(mounted) {
+    if (!mounted || !this.ffmpeg) return
+    try {
+      await this.ffmpeg.unmount(WORKERFS_MOUNT_DIR)
+    } catch {
+      // Ignore unmount errors
+    }
+  }
+
+  /**
+   * Executes an FFmpeg job using WORKERFS zero-copy input mounting, progress tracking, and strict cleanup.
+   */
+  async runJob({
+    inputBlob,
+    extraFiles = [],
+    args,
+    outputName = 'output.mp4',
+    outputMime = 'video/mp4',
+    returnUint8 = false,
+    onProgress,
+  }) {
     await this.load()
 
     const inputName = this.getInputFilename(inputBlob)
-    const filesToClean = [inputName, outputName]
+    const filesToClean = [outputName]
     const logs = []
+    let mounted = false
 
     this.activeProgressCallback = onProgress || null
     this.activeLogCallback = (msg) => {
@@ -225,14 +345,18 @@ class FFmpegService {
     }
 
     try {
-      await this.ffmpeg.writeFile(inputName, await fetchFile(inputBlob))
+      const mountResult = await this.mountInputBlob(inputBlob, inputName)
+      mounted = mountResult.mounted
+      if (!mounted) {
+        filesToClean.push(inputName)
+      }
 
       for (const item of extraFiles) {
         await this.ffmpeg.writeFile(item.name, item.data)
         filesToClean.push(item.name)
       }
 
-      const resolvedArgs = args.map((arg) => (arg === '__INPUT__' ? inputName : arg))
+      const resolvedArgs = args.map((arg) => (arg === '__INPUT__' ? mountResult.inputPath : arg))
       const exitCode = await this.ffmpeg.exec(resolvedArgs)
 
       if (exitCode !== 0) {
@@ -242,20 +366,85 @@ class FFmpegService {
 
       const data = await this.ffmpeg.readFile(outputName)
       const uint8 = data instanceof Uint8Array ? data : new Uint8Array(data)
-      return new Blob([uint8.buffer], { type: 'video/mp4' })
+      if (returnUint8) {
+        return uint8
+      }
+      return new Blob([uint8.buffer], { type: outputMime })
     } finally {
       this.activeProgressCallback = null
       this.activeLogCallback = null
       await this.cleanupFiles(filesToClean)
+      await this.unmountInput(mounted)
     }
   }
 
   /**
-   * Tool 1: Fast exact segment trim.
+   * Streams lightweight mono Float32 PCM audio directly out of long/large videos (25+ min)
+   * using WORKERFS — avoids Web Audio decodeAudioData OOM crashes.
    */
-  async trimVideo(inputBlob, { start, end }, onProgress) {
+  async extractMonoPcm(inputBlob, sampleRate = 16000, onProgress = null) {
+    const uint8 = await this.runJob({
+      inputBlob,
+      outputName: 'audio.f32',
+      returnUint8: true,
+      onProgress,
+      args: [
+        '-i',
+        '__INPUT__',
+        '-vn',
+        '-ac',
+        '1',
+        '-ar',
+        String(sampleRate),
+        '-f',
+        'f32le',
+        '-acodec',
+        'pcm_f32le',
+        'audio.f32',
+      ],
+    })
+
+    // Ensure 4-byte alignment for Float32Array view
+    const alignedByteLen = uint8.byteLength - (uint8.byteLength % 4)
+    const copyBuf = uint8.buffer.slice(uint8.byteOffset, uint8.byteOffset + alignedByteLen)
+    const samples = new Float32Array(copyBuf)
+    return {
+      samples,
+      sampleRate,
+      duration: samples.length / Math.max(1, sampleRate),
+    }
+  }
+
+  /**
+   * Tool 1: Segment trim.
+   * Supports ultra-fast `-c copy` stream-copy mode (ideal for 25+ minute videos: finishes in seconds!)
+   * as well as frame-accurate H.264 re-encoding.
+   */
+  async trimVideo(inputBlob, { start, end, fastCopy = false }, onProgress) {
     const safeStart = Math.max(0, Number(start) || 0)
     const safeDuration = Math.max(0.1, (Number(end) || safeStart + 1) - safeStart)
+
+    if (fastCopy) {
+      return this.runJob({
+        inputBlob,
+        onProgress,
+        args: [
+          '-ss',
+          safeStart.toFixed(3),
+          '-i',
+          '__INPUT__',
+          '-t',
+          safeDuration.toFixed(3),
+          '-c',
+          'copy',
+          '-avoid_negative_ts',
+          'make_zero',
+          '-movflags',
+          '+faststart',
+          'output.mp4',
+        ],
+      })
+    }
 
     return this.runJob({
       inputBlob,
@@ -389,8 +578,8 @@ class FFmpegService {
 
   /**
    * Tool 4 & Auto-Short Step 3:
-   * Burns subtitles using local Roboto-Bold.ttf in MEMFS via drawtext + textfile
-   * to guarantee flawless Spanish UTF-8 accents/punctuation and crisp black borders.
+   * Burns subtitles using local Roboto-Bold.ttf in MEMFS via drawtext + textfile.
+   * Supports font sizes from 0 px upwards (0 px cleanly omits text) and progressive word-by-word sync.
    */
   async burnSubtitles(inputBlob, { subtitles, style, isVertical = false }, onProgress) {
     await this.ensureFontLoaded()
@@ -400,25 +589,39 @@ class FFmpegService {
       throw new Error('No hay subtítulos con texto para quemar en el video.')
     }
 
-    const fontSize = Math.max(16, Math.min(96, Number(style?.fontSize) || 34))
+    const fontSize = normalizeFontSize(style?.fontSize, 36)
+
+    // 0 px means invisible captions: return a clean stream copy without failing FFmpeg drawtext
+    if (fontSize === 0) {
+      return this.runJob({
+        inputBlob,
+        onProgress,
+        args: ['-i', '__INPUT__', '-c', 'copy', '-movflags', '+faststart', 'output.mp4'],
+      })
+    }
+
     const rawHex = String(style?.color || '#FFFFFF').replace('#', '')
     const fontColor = `0x${/^[0-9a-fA-F]{6}$/.test(rawHex) ? rawHex : 'FFFFFF'}`
     const borderWidth = Math.max(0, Math.min(10, Number(style?.borderWidth ?? 3)))
     const maxCharsPerLine = isVertical ? 22 : 36
-    const lineHeight = Math.round(fontSize * 1.28)
+    const lineHeight = Math.max(4, Math.round(fontSize * 1.28))
     const bottomMargin = isVertical ? 140 : 54
+
+    const captionEvents = expandSubtitleEvents(validSubs, {
+      wordByWord: style?.wordByWord !== false,
+    })
 
     const encoder = new TextEncoder()
     const extraFiles = []
     const drawFilters = ['scale=trunc(iw/2)*2:trunc(ih/2)*2']
 
-    validSubs.forEach((sub, subIdx) => {
-      const start = Math.max(0, Number(sub.start) || 0).toFixed(3)
-      const end = Math.max(Number(sub.start) + 0.1, Number(sub.end) || Number(sub.start) + 1).toFixed(3)
-      const lines = wrapSubtitleLines(sub.text, maxCharsPerLine)
+    captionEvents.forEach((ev, evIdx) => {
+      const start = Math.max(0, Number(ev.start) || 0).toFixed(3)
+      const end = Math.max(Number(ev.start) + 0.05, Number(ev.end) || Number(ev.start) + 0.5).toFixed(3)
+      const lines = wrapSubtitleLines(ev.text, maxCharsPerLine)
 
       lines.forEach((line, lineIdx) => {
-        const textFileName = `sub_${subIdx}_${lineIdx}.txt`
+        const textFileName = `sub_${evIdx}_${lineIdx}.txt`
         extraFiles.push({
           name: textFileName,
           data: encoder.encode(line),
@@ -485,10 +688,10 @@ class FFmpegService {
 
   /**
    * Optional JSON Script Mode:
-   * 1. Cuts & concatenates resolved clips from timeline[].video_cuts in order.
+   * 1. Cuts & concatenates resolved clips from timeline[].video_cuts in order (via WORKERFS).
    * 2. Applies 9:16 vertical formatting automatically when project.aspect_ratio is "9:16".
    * 3. Ducks original video audio by original_video_volume and optionally mixes a voiceover track with voiceover_volume.
-   * 4. Writes generated SRT to MEMFS and burns all subtitles with Roboto-Bold.ttf at bottom_center.
+   * 4. Writes generated SRT to MEMFS and burns all subtitles with Roboto-Bold.ttf at bottom_center (supporting 0px+ & word sync).
    */
   async renderFromJsonScript(
     inputBlob,
@@ -561,28 +764,32 @@ class FFmpegService {
     }
 
     const validSubs = (subtitles || []).filter((s) => s.text && s.text.trim().length > 0)
+    const fontSize = normalizeFontSize(subtitleStyle?.fontSize, 36)
     let finalVideoPad = '[vfmt]'
 
-    if (validSubs.length > 0) {
-      const fontSize = Math.max(16, Math.min(96, Number(subtitleStyle?.fontSize) || 36))
+    if (validSubs.length > 0 && fontSize > 0) {
       const rawHex = String(subtitleStyle?.color || '#FFFFFF').replace('#', '')
       const fontColor = `0x${/^[0-9a-fA-F]{6}$/.test(rawHex) ? rawHex : 'FFFFFF'}`
       const borderWidth = Math.max(0, Math.min(10, Number(subtitleStyle?.borderWidth ?? 3)))
       const maxCharsPerLine = isVertical ? 22 : 36
-      const lineHeight = Math.round(fontSize * 1.28)
+      const lineHeight = Math.max(4, Math.round(fontSize * 1.28))
       const bottomMargin = isVertical ? 140 : 54
 
+      const captionEvents = expandSubtitleEvents(validSubs, {
+        wordByWord: subtitleStyle?.wordByWord !== false,
+      })
+
       const drawFilters = []
-      validSubs.forEach((sub, subIdx) => {
-        const start = Math.max(0, Number(sub.start) || 0).toFixed(3)
+      captionEvents.forEach((ev, evIdx) => {
+        const start = Math.max(0, Number(ev.start) || 0).toFixed(3)
         const end = Math.max(
-          Number(sub.start) + 0.1,
-          Number(sub.end) || Number(sub.start) + 1
+          Number(ev.start) + 0.05,
+          Number(ev.end) || Number(ev.start) + 0.5
         ).toFixed(3)
-        const lines = wrapSubtitleLines(sub.text, maxCharsPerLine)
+        const lines = wrapSubtitleLines(ev.text, maxCharsPerLine)
 
         lines.forEach((line, lineIdx) => {
-          const textFileName = `jsub_${subIdx}_${lineIdx}.txt`
+          const textFileName = `jsub_${evIdx}_${lineIdx}.txt`
           extraFiles.push({
             name: textFileName,
             data: encoder.encode(line),
